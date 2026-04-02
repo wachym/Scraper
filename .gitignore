@@ -1,8 +1,35 @@
-/ARCAT_Scraped_Data.xlsx
-/ARCAT_Scraped_Data_20251229_195304.xlsx
-/ARCAT_Scraped_Data_Partial.xlsx
-/Building product categories for arcat (1).xlsx
-/checkpoints
-/__pycache__
-/~$ARCAT_Scraped_Data.xlsx
-/~$ARCAT_Scraped_Data_20251229_195304.xlsx
+# ── Output files ───────────────────────────────────────────
+*.xlsx
+*.xls
+*.csv
+
+# Excel lock files (created when a file is open)
+~$*.xlsx
+~$*.xls
+
+# ── Checkpoints ─────────────────────────────────────────────
+checkpoints/
+
+# ── Debug HTML dumps ────────────────────────────────────────
+debug_*.html
+
+# ── Python ──────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# ── Virtual environments ─────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ── Logs ────────────────────────────────────────────────────
+*.log
+
+# ── OS / editor ─────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
