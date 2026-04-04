@@ -68,7 +68,7 @@ HEADERS = {
 REQUEST_DELAY = 1.5  # Delay between requests
 
 # Checkpoint settings
-CHECKPOINT_DIR = "c:/Users/user1/Desktop/PersonalGit/Scraper/checkpoints"
+CHECKPOINT_DIR = "C:/Users/IMMIGRATION/Documents/Scraper/checkpoints"
 CHECKPOINT_FILE = os.path.join(CHECKPOINT_DIR, "sweets_checkpoint.json")
 CHECKPOINT_INTERVAL = 10  # Save checkpoint every N products scraped
 
@@ -78,8 +78,8 @@ RETRY_DELAY_BASE = 5
 REQUEST_TIMEOUT = 30
 
 # Output files
-OUTPUT_FILE = "c:/Users/user1/Desktop/PersonalGit/Scraper/SWEETS_Scraped_Data.xlsx"
-PARTIAL_SAVE_FILE = "c:/Users/user1/Desktop/PersonalGit/Scraper/SWEETS_Scraped_Data_Partial.xlsx"
+OUTPUT_FILE = "C:/Users/IMMIGRATION/Documents/Scraper/SWEETS_Scraped_Data.xlsx"
+PARTIAL_SAVE_FILE = "C:/Users/IMMIGRATION/Documents/Scraper/SWEETS_Scraped_Data_Partial.xlsx"
 
 # US State abbreviations to full names
 STATE_ABBREV_TO_FULL = {
