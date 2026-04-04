@@ -614,9 +614,17 @@ class CADDetailsScraper:
         """
         logger.info(f"Collecting specs: {division.code} - {division.name}")
 
-        # Step 1 — load the division page to get sub-section links
-        html = self._get_page_selenium(division.url, wait_selector="body")
+        # Step 1 — load the division page to get sub-section links (retry on failure)
+        html = None
+        for attempt in range(3):
+            html = self._get_page_selenium(division.url, wait_selector="body")
+            if html:
+                break
+            wait = 15 * (attempt + 1)
+            logger.warning(f"  Division page failed (attempt {attempt+1}/3) — retrying in {wait}s…")
+            time.sleep(wait)
         if not html:
+            logger.error(f"  Could not load division {division.code} after 3 attempts — skipping")
             return division
 
         soup = BeautifulSoup(html, 'html.parser')
@@ -652,7 +660,12 @@ class CADDetailsScraper:
                 else:
                     paged_url = f"{page_url}?page={page_num}"
 
-                page_html = self._get_page_selenium(paged_url, wait_selector="body")
+                page_html = None
+                for attempt in range(2):
+                    page_html = self._get_page_selenium(paged_url, wait_selector="body")
+                    if page_html:
+                        break
+                    time.sleep(10 * (attempt + 1))
                 if not page_html:
                     break
 
@@ -1226,10 +1239,13 @@ class CADDetailsScraper:
         query_parts = [f'"{company_name}"']
         if context:
             query_parts.append(context)
-        query_parts.extend(['construction', 'contact', 'address'])
+        query_parts.extend(['manufacturer', 'contact', 'address'])
         query = ' '.join(query_parts)
 
         contact: Dict = {}
+        result_urls: List[str] = []
+
+        # ── DuckDuckGo ────────────────────────────────────────────────────────
         try:
             time.sleep(SEARCH_DELAY)
             resp = self.search_session.post(
@@ -1241,36 +1257,56 @@ class CADDetailsScraper:
             resp.raise_for_status()
             search_soup = BeautifulSoup(resp.text, 'html.parser')
 
-            # Collect result URLs
-            result_urls: List[str] = []
             for a in search_soup.find_all('a', href=re.compile(r'^https?://')):
                 href = a.get('href', '')
                 dm = re.search(r'https?://(?:www\.)?([a-zA-Z0-9.-]+)', href)
                 if dm and dm.group(1).lower() not in EXCLUDED_DOMAINS:
                     result_urls.append(href)
-                    if len(result_urls) >= 8:
+                    if len(result_urls) >= 15:
                         break
 
-            # Also check DuckDuckGo's redirect hrefs (/l/?uddg=…)
             for a in search_soup.find_all('a', href=re.compile(r'/l/\?uddg=')):
                 raw = a.get('href', '')
                 decoded = urllib.parse.unquote(raw.split('uddg=')[-1].split('&')[0])
                 dm = re.search(r'https?://(?:www\.)?([a-zA-Z0-9.-]+)', decoded)
                 if dm and dm.group(1).lower() not in EXCLUDED_DOMAINS:
-                    result_urls.append(decoded)
-                    if len(result_urls) >= 8:
+                    if decoded not in result_urls:
+                        result_urls.append(decoded)
+                    if len(result_urls) >= 15:
                         break
-
-            company_site = self._identify_company_website(result_urls, company_name)
-            if company_site:
-                contact['website'] = company_site
-                wc = self._fetch_company_website_contact(company_site, company_name)
-                for k, v in wc.items():
-                    if v and not contact.get(k):
-                        contact[k] = v
 
         except Exception as exc:
             logger.debug(f"DuckDuckGo search failed for '{company_name}': {exc}")
+
+        # ── Bing fallback (if DDG returned nothing) ───────────────────────────
+        if not result_urls:
+            try:
+                time.sleep(SEARCH_DELAY)
+                bing_resp = self.search_session.get(
+                    "https://www.bing.com/search",
+                    params={'q': query},
+                    headers={**HEADERS, 'Referer': 'https://www.bing.com/'},
+                    timeout=REQUEST_TIMEOUT,
+                )
+                bing_soup = BeautifulSoup(bing_resp.text, 'html.parser')
+                for a in bing_soup.find_all('a', href=re.compile(r'^https?://')):
+                    href = a.get('href', '')
+                    dm = re.search(r'https?://(?:www\.)?([a-zA-Z0-9.-]+)', href)
+                    if dm and dm.group(1).lower() not in EXCLUDED_DOMAINS:
+                        if href not in result_urls:
+                            result_urls.append(href)
+                        if len(result_urls) >= 15:
+                            break
+            except Exception as exc:
+                logger.debug(f"Bing search failed for '{company_name}': {exc}")
+
+        company_site = self._identify_company_website(result_urls, company_name)
+        if company_site:
+            contact['website'] = company_site
+            wc = self._fetch_company_website_contact(company_site, company_name)
+            for k, v in wc.items():
+                if v and not contact.get(k):
+                    contact[k] = v
 
         return contact
 
@@ -1307,16 +1343,29 @@ class CADDetailsScraper:
         Extraction order per page:
           1. JSON-LD schema.org (Organisation / LocalBusiness) — most reliable
           2. itemprop microdata
-          3. mailto link for email
-          4. Regex patterns for phone and address
+          3. <address> HTML tag parsing
+          4. Footer extraction
+          5. mailto link for email
+          6. Regex phone
+          7. Regex fax
+          8. Regex address
         """
         if website in self._company_website_cache:
             return self._company_website_cache[website]
 
         result: Dict = {}
         base = website.rstrip('/')
-        pages = [base, f"{base}/contact", f"{base}/contact-us",
-                 f"{base}/about", f"{base}/about-us", f"{base}/company"]
+        pages = [
+            base,
+            f"{base}/contact",
+            f"{base}/contact-us",
+            f"{base}/about",
+            f"{base}/about-us",
+            f"{base}/company",
+            f"{base}/locations",
+            f"{base}/our-locations",
+            f"{base}/find-us",
+        ]
 
         for page_url in pages:
             try:
@@ -1391,7 +1440,76 @@ class CADDetailsScraper:
 
                 page_text = soup.get_text(' ', strip=True)
 
-                # ── 3. mailto link ────────────────────────────────────────────
+                # ── 3. <address> HTML tag (common on contact/about pages) ─────
+                if not result.get('address'):
+                    for addr_tag in soup.find_all('address'):
+                        addr_html = str(addr_tag)
+                        addr_html = re.sub(r'<br\s*/?\s*>', '\n', addr_html, flags=re.IGNORECASE)
+                        addr_text = re.sub(r'<[^>]+>', ' ', addr_html)
+                        lines = [l.strip() for l in addr_text.splitlines() if l.strip()]
+
+                        for line in lines:
+                            if not result.get('phone'):
+                                pm = re.search(r'(?:tel|ph|phone)?[:\s]*'
+                                               r'(?:\+?1[-.\s]?)?\(?(\d{3})\)?[-.\s](\d{3})[-.\s](\d{4})',
+                                               line, re.IGNORECASE)
+                                if pm:
+                                    result['phone'] = f"({pm.group(1)}) {pm.group(2)}-{pm.group(3)}"
+                            if not result.get('fax'):
+                                fm = re.search(r'fax[^:]{0,10}:\s*'
+                                               r'(?:\+?1[-.\s]?)?\(?(\d{3})\)?[-.\s](\d{3})[-.\s](\d{4})',
+                                               line, re.IGNORECASE)
+                                if fm:
+                                    result['fax'] = f"({fm.group(1)}) {fm.group(2)}-{fm.group(3)}"
+                            if not result.get('email') and '@' in line:
+                                em = re.search(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', line)
+                                if em and not any(d in em.group().lower()
+                                                  for d in ['noreply', 'donotreply', 'example']):
+                                    result['email'] = em.group()
+
+                        # Try city/state/zip from the last address-like line
+                        if not result.get('address'):
+                            am = re.search(
+                                r'(\d+\s+[A-Za-z][^,\n]{3,60}?),\s*'
+                                r'([A-Za-z][A-Za-z\s.]{1,40}?),?\s*([A-Z]{2})\s+(\d{5}(?:-\d{4})?)',
+                                addr_text
+                            )
+                            if am:
+                                result['address']  = am.group(1).strip()
+                                result['city']     = am.group(2).strip()
+                                result['state']    = STATE_ABBREV_TO_FULL.get(am.group(3), am.group(3))
+                                result['zip_code'] = am.group(4)
+                        if result.get('address'):
+                            break
+
+                # ── 4. Footer extraction (addresses very commonly in footers) ─
+                if not result.get('address'):
+                    footer = soup.find('footer') or soup.find(
+                        attrs={'class': re.compile(r'footer', re.I)}
+                    )
+                    if footer:
+                        for tag in footer.find_all(['script', 'style', 'nav']):
+                            tag.decompose()
+                        footer_text = footer.get_text(' ', strip=True)
+                        am = re.search(
+                            r'(\d+\s+[A-Za-z][^,\n]{3,60}?),\s*'
+                            r'([A-Za-z][A-Za-z\s.]{1,40}?),?\s*([A-Z]{2})\s+(\d{5}(?:-\d{4})?)',
+                            footer_text
+                        )
+                        if am:
+                            result['address']  = am.group(1).strip()
+                            result['city']     = am.group(2).strip()
+                            result['state']    = STATE_ABBREV_TO_FULL.get(am.group(3), am.group(3))
+                            result['zip_code'] = am.group(4)
+                        if not result.get('email'):
+                            em = re.search(
+                                r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', footer_text
+                            )
+                            if em and not any(d in em.group().lower()
+                                              for d in ['noreply', 'donotreply', 'example']):
+                                result['email'] = em.group()
+
+                # ── 5. mailto link ────────────────────────────────────────────
                 if not result.get('email'):
                     ml = soup.find('a', href=re.compile(r'^mailto:', re.IGNORECASE))
                     if ml:
@@ -1401,7 +1519,7 @@ class CADDetailsScraper:
                         ):
                             result['email'] = email
 
-                # ── 4. Regex phone ────────────────────────────────────────────
+                # ── 6. Regex phone ────────────────────────────────────────────
                 if not result.get('phone'):
                     pm = re.search(
                         r'(?:phone|tel|call)[^:]{0,15}:\s*'
@@ -1411,7 +1529,7 @@ class CADDetailsScraper:
                     if pm:
                         result['phone'] = f"({pm.group(1)}) {pm.group(2)}-{pm.group(3)}"
 
-                # ── 5. Regex fax ──────────────────────────────────────────────
+                # ── 7. Regex fax ──────────────────────────────────────────────
                 if not result.get('fax'):
                     fm = re.search(
                         r'fax[^:]{0,15}:\s*(?:\+?1[-.\s]?)?\(?(\d{3})\)?[-.\s](\d{3})[-.\s](\d{4})',
@@ -1420,7 +1538,7 @@ class CADDetailsScraper:
                     if fm:
                         result['fax'] = f"({fm.group(1)}) {fm.group(2)}-{fm.group(3)}"
 
-                # ── 6. Regex address (City, ST XXXXX pattern) ─────────────────
+                # ── 8. Regex address (City, ST XXXXX pattern) ─────────────────
                 if not result.get('address'):
                     am = re.search(
                         r'(\d+\s+[A-Za-z][^,\n]{3,60}?),\s*'
