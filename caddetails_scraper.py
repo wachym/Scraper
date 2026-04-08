@@ -77,20 +77,20 @@ HEADERS = {
 REQUEST_DELAY        = 2.0   # seconds between caddetails page loads
 SEARCH_DELAY         = 3.5   # seconds between DuckDuckGo / external site requests
 PAGE_LOAD_WAIT       = 12    # seconds to wait for page to render
-CLOUDFLARE_WAIT_MAX  = 60    # max seconds to wait for Cloudflare challenge to clear
+CLOUDFLARE_WAIT_MAX  = 80    # max seconds to wait for Cloudflare challenge to clear
 CHROME_VERSION       = 146   # match installed Chrome version
 MAX_RETRIES     = 3
 RETRY_DELAY_BASE = 5
 REQUEST_TIMEOUT  = 30
 
 # Checkpoint
-CHECKPOINT_DIR  = "c:/Users/user1/Desktop/PersonalGit/Scraper/checkpoints"
+CHECKPOINT_DIR  = "C:/Users/IMMIGRATION/Documents/Scraper/checkpoints"
 CHECKPOINT_FILE = os.path.join(CHECKPOINT_DIR, "caddetails_checkpoint.json")
 CHECKPOINT_INTERVAL = 10
 
 # Output
-OUTPUT_FILE      = "c:/Users/user1/Desktop/PersonalGit/Scraper/CADDETAILS_Scraped_Data.xlsx"
-PARTIAL_SAVE_FILE = "c:/Users/user1/Desktop/PersonalGit/Scraper/CADDETAILS_Scraped_Data_Partial.xlsx"
+OUTPUT_FILE      = "C:/Users/IMMIGRATION/Documents/Scraper/CADDETAILS_Scraped_Data.xlsx"
+PARTIAL_SAVE_FILE = "C:/Users/IMMIGRATION/Documents/Scraper/CADDETAILS_Scraped_Data_Partial.xlsx"
 
 # Domains to skip when looking for a company's own website
 EXCLUDED_DOMAINS = {
@@ -269,7 +269,7 @@ class CADDetailsScraper:
     company-website scraping are used as enrichment layers.
     """
 
-    def __init__(self, use_search_enrichment: bool = True):
+    def __init__(self, use_search_enrichment: bool = True, reprocess_missing_location: bool = False):
         """
         Args:
             use_search_enrichment: Search DuckDuckGo for company contact data
@@ -284,6 +284,7 @@ class CADDetailsScraper:
             )
 
         self.use_search_enrichment = use_search_enrichment
+        self.reprocess_missing_location = reprocess_missing_location
         self.driver = None
 
         self.divisions: List[Division] = []
@@ -298,6 +299,17 @@ class CADDetailsScraper:
         # Caches to avoid redundant network calls
         self._company_search_cache: Dict[str, Dict] = {}
         self._company_website_cache: Dict[str, Dict] = {}
+        self.location_stats = {
+            "processed_specs": 0,
+            "with_address": 0,
+            "with_city": 0,
+            "with_state": 0,
+            "with_zip": 0,
+            "enrichment_attempts": 0,
+            "enrichment_recovered_location": 0,
+            "retry_attempts": 0,
+            "retry_recovered_location": 0,
+        }
 
         self._setup_checkpoint_dir()
         self._setup_signal_handlers()
@@ -809,11 +821,23 @@ class CADDetailsScraper:
             soup = BeautifulSoup(spec_html, 'html.parser')
             self._extract_company_name(spec, soup)
             self._extract_spec_metadata(spec, soup, spec_html)
+            self._extract_location_from_text(spec, soup.get_text(' ', strip=True))
             self._extract_download_types(spec, spec_html)
 
         # Internet search enrichment when key fields are still blank
         if self.use_search_enrichment and self._needs_enrichment(spec):
+            self.location_stats["enrichment_attempts"] += 1
+            had_location_before = self._has_location_data(spec)
             self._enrich_from_internet(spec)
+            if not had_location_before and self._has_location_data(spec):
+                self.location_stats["enrichment_recovered_location"] += 1
+
+        # If still partial location, run one additional targeted pass.
+        if self._has_partial_location_data(spec):
+            self._attempt_location_recovery(spec)
+
+        self._normalize_location_fields(spec)
+        self._update_location_stats(spec)
 
         logger.info(
             f"Scraped: {spec.company_name} | "
@@ -876,6 +900,10 @@ class CADDetailsScraper:
                         spec.website = website
                         break
 
+        # Best-effort location extraction from visible company profile content.
+        page_text = soup.get_text(' ', strip=True)
+        self._extract_location_from_text(spec, page_text)
+
     def _extract_company_name(self, spec: Spec, soup: BeautifulSoup):
         """Extract company / manufacturer name if not already set."""
         if spec.company_name:
@@ -931,6 +959,93 @@ class CADDetailsScraper:
 
         # Tertiary: raw regex scan of HTML
         self._extract_contact_regex_fallback(spec, html)
+
+    def _extract_location_from_text(self, spec: Spec, text: str):
+        """Extract city/state/zip and street from free text blocks."""
+        if not text:
+            return
+
+        # US pattern: Street, City, ST ZIP
+        us_match = re.search(
+            r'(\d+\s+[A-Za-z0-9#.,\-\s]{4,80}?),\s*([A-Za-z][A-Za-z.\-\s]{1,40}),\s*([A-Z]{2})\s+(\d{5}(?:-\d{4})?)'
+            , text
+        )
+        if us_match:
+            if not spec.address:
+                spec.address = us_match.group(1).strip()
+            if not spec.city:
+                spec.city = us_match.group(2).strip()
+            if not spec.state:
+                abbr = us_match.group(3).strip().upper()
+                spec.state = STATE_ABBREV_TO_FULL.get(abbr, abbr)
+            if not spec.zip_code:
+                spec.zip_code = us_match.group(4).strip()
+            return
+
+        # Canadian pattern: Street, City, PR A1A 1A1
+        ca_match = re.search(
+            r'(\d+\s+[A-Za-z0-9#.,\-\s]{4,80}?),\s*([A-Za-z][A-Za-z.\-\s]{1,40}),\s*([A-Z]{2})\s+([A-Z]\d[A-Z]\s*\d[A-Z]\d)'
+            , text
+        )
+        if ca_match:
+            if not spec.address:
+                spec.address = ca_match.group(1).strip()
+            if not spec.city:
+                spec.city = ca_match.group(2).strip()
+            if not spec.state:
+                abbr = ca_match.group(3).strip().upper()
+                spec.state = STATE_ABBREV_TO_FULL.get(abbr, abbr)
+            if not spec.zip_code:
+                spec.zip_code = ca_match.group(4).strip().upper()
+
+    def _normalize_location_fields(self, spec: Spec):
+        """Normalize and validate address/city/state/zip fields."""
+        spec.address = re.sub(r'\s+', ' ', (spec.address or '')).strip(' ,;')
+        spec.city = re.sub(r'\s+', ' ', (spec.city or '')).strip(' ,;')
+        spec.state = re.sub(r'\s+', ' ', (spec.state or '')).strip(' ,;')
+        spec.zip_code = re.sub(r'\s+', ' ', (spec.zip_code or '')).strip(' ,;').upper()
+
+        if len(spec.state) == 2:
+            spec.state = STATE_ABBREV_TO_FULL.get(spec.state.upper(), spec.state.upper())
+
+        if spec.zip_code:
+            us_ok = bool(re.match(r'^\d{5}(?:-\d{4})?$', spec.zip_code))
+            ca_ok = bool(re.match(r'^[A-Z]\d[A-Z]\s?\d[A-Z]\d$', spec.zip_code))
+            if not us_ok and not ca_ok:
+                spec.zip_code = ""
+
+    def _has_location_data(self, spec: Spec) -> bool:
+        return bool(spec.address or spec.city or spec.state or spec.zip_code)
+
+    def _has_complete_location_data(self, spec: Spec) -> bool:
+        return bool(spec.address and spec.city and spec.state and spec.zip_code)
+
+    def _has_partial_location_data(self, spec: Spec) -> bool:
+        location_fields = [bool(spec.address), bool(spec.city), bool(spec.state), bool(spec.zip_code)]
+        return any(location_fields) and not all(location_fields)
+
+    def _attempt_location_recovery(self, spec: Spec):
+        """Attempt one targeted recovery pass for missing location fields."""
+        if spec.website:
+            website_contact = self._fetch_company_website_contact(spec.website, spec.company_name)
+            self._apply_enrichment(spec, website_contact)
+            self._normalize_location_fields(spec)
+
+        if self.use_search_enrichment and self._has_partial_location_data(spec):
+            search_contact = self._search_duckduckgo(spec.company_name, spec.division_name)
+            self._apply_enrichment(spec, search_contact)
+            self._normalize_location_fields(spec)
+
+    def _update_location_stats(self, spec: Spec):
+        self.location_stats["processed_specs"] += 1
+        if spec.address:
+            self.location_stats["with_address"] += 1
+        if spec.city:
+            self.location_stats["with_city"] += 1
+        if spec.state:
+            self.location_stats["with_state"] += 1
+        if spec.zip_code:
+            self.location_stats["with_zip"] += 1
 
     def _parse_contact_block(self, spec: Spec, block):
         """Parse a contact/address HTML block into spec fields."""
@@ -1229,6 +1344,7 @@ class CADDetailsScraper:
         for field_name in ('address', 'city', 'state', 'zip_code', 'phone', 'fax', 'email', 'website'):
             if not getattr(spec, field_name) and contact.get(field_name):
                 setattr(spec, field_name, contact[field_name])
+        self._normalize_location_fields(spec)
 
     def _search_duckduckgo(self, company_name: str, context: str = "") -> Dict:
         """POST a query to DuckDuckGo HTML search and parse company contact info.
@@ -1317,6 +1433,8 @@ class CADDetailsScraper:
 
         company_words = set(re.findall(r'[a-z]+', company_name.lower()))
         company_words -= {'inc', 'llc', 'ltd', 'corp', 'company', 'co', 'the', 'and', 'of', 'group'}
+        if not company_words:
+            company_words = set(re.findall(r'[a-z]+', company_name.lower()))
 
         best_url, best_score = None, -1
         for url in urls[:10]:
@@ -1329,13 +1447,20 @@ class CADDetailsScraper:
 
             domain_stem = domain.split('.')[0]
             overlap = len(company_words & set(re.findall(r'[a-z]+', domain_stem)))
-            score = overlap + (0.5 if '.com' in url else 0)
+            path = urllib.parse.urlparse(url).path.lower()
+            aggregator_penalty = -2 if any(
+                bad in path for bad in ['/directory', '/companies', '/listing', '/profiles']
+            ) else 0
+            query_penalty = -1 if urllib.parse.urlparse(url).query else 0
+            tld_bonus = 0.5 if domain.endswith('.com') else 0.0
+            exact_stem_bonus = 1.5 if any(word == domain_stem for word in company_words) else 0
+            score = overlap + tld_bonus + exact_stem_bonus + aggregator_penalty + query_penalty
 
             if score > best_score:
                 best_score = score
                 best_url = url.split('?')[0].rstrip('/')
 
-        return best_url
+        return best_url if best_score >= 1 else None
 
     def _fetch_company_website_contact(self, website: str, company_name: str = "") -> Dict:
         """Scrape the company website for contact info.
@@ -1356,15 +1481,15 @@ class CADDetailsScraper:
         result: Dict = {}
         base = website.rstrip('/')
         pages = [
-            base,
             f"{base}/contact",
             f"{base}/contact-us",
-            f"{base}/about",
-            f"{base}/about-us",
-            f"{base}/company",
             f"{base}/locations",
             f"{base}/our-locations",
             f"{base}/find-us",
+            base,
+            f"{base}/about",
+            f"{base}/about-us",
+            f"{base}/company",
         ]
 
         for page_url in pages:
@@ -1561,6 +1686,51 @@ class CADDetailsScraper:
 
         self._company_website_cache[website] = result
         return result
+
+    def _record_needs_reprocess(self, spec: Spec) -> bool:
+        """True when a record should be revisited for location completeness."""
+        return not self._has_complete_location_data(spec)
+
+    def _run_missing_location_retry(self, divisions_to_process: List[Division]):
+        """Retry location enrichment for specs still missing location fields."""
+        retry_targets: List[Spec] = []
+        for div in divisions_to_process:
+            for spec in div.specs:
+                if self._record_needs_reprocess(spec):
+                    retry_targets.append(spec)
+
+        if not retry_targets:
+            return
+
+        logger.info(f"Retrying missing location fields for {len(retry_targets):,} specs...")
+        for spec in retry_targets:
+            before = self._has_complete_location_data(spec)
+            self.location_stats["retry_attempts"] += 1
+            self._attempt_location_recovery(spec)
+            self._normalize_location_fields(spec)
+            if not before and self._has_complete_location_data(spec):
+                self.location_stats["retry_recovered_location"] += 1
+
+    def _log_location_quality_summary(self):
+        total = self.location_stats["processed_specs"]
+        if total <= 0:
+            return
+
+        def pct(count: int) -> float:
+            return (count / total) * 100
+
+        logger.info("=" * 62)
+        logger.info("LOCATION DATA QUALITY SUMMARY")
+        logger.info(f"Processed specs        : {total:,}")
+        logger.info(f"With address           : {self.location_stats['with_address']:,} ({pct(self.location_stats['with_address']):.1f}%)")
+        logger.info(f"With city              : {self.location_stats['with_city']:,} ({pct(self.location_stats['with_city']):.1f}%)")
+        logger.info(f"With state             : {self.location_stats['with_state']:,} ({pct(self.location_stats['with_state']):.1f}%)")
+        logger.info(f"With ZIP/postal        : {self.location_stats['with_zip']:,} ({pct(self.location_stats['with_zip']):.1f}%)")
+        logger.info(f"Enrichment attempts    : {self.location_stats['enrichment_attempts']:,}")
+        logger.info(f"Recovered by enrichment: {self.location_stats['enrichment_recovered_location']:,}")
+        logger.info(f"Retry attempts         : {self.location_stats['retry_attempts']:,}")
+        logger.info(f"Recovered by retry     : {self.location_stats['retry_recovered_location']:,}")
+        logger.info("=" * 62)
 
     # ── Utilities ──────────────────────────────────────────────────────────────
 
@@ -1772,7 +1942,8 @@ class CADDetailsScraper:
                 self._restore_from_checkpoint(ckpt)
                 for div in self.divisions:
                     for spec in div.specs:
-                        if spec.phone or spec.email or spec.address:
+                        complete_contact = bool(spec.phone and spec.website and spec.address and spec.city and spec.state and spec.zip_code)
+                        if complete_contact and not (self.reprocess_missing_location and self._record_needs_reprocess(spec)):
                             scraped_urls.add(spec.url)
                 logger.info(f"Resuming — {len(scraped_urls)} specs already done")
 
@@ -1830,6 +2001,9 @@ class CADDetailsScraper:
                     if self.specs_scraped_count % 10 == 0:
                         logger.info(f"  {self.progress.get_status_line()}")
 
+            self._run_missing_location_retry(divisions_to_process)
+            self._log_location_quality_summary()
+
             if not self.interrupted:
                 logger.info(f"\nScraping complete! {self.progress.get_status_line()}")
                 self._save_checkpoint()
@@ -1860,7 +2034,7 @@ EXAMPLES:
   python caddetails_scraper.py
   python caddetails_scraper.py --max-divisions 5
   python caddetails_scraper.py --resume
-  python caddetails_scraper.py --no-enrichment --no-headless
+  python caddetails_scraper.py --resume --reprocess-missing-location
   python caddetails_scraper.py --output CADDETAILS_Data.xlsx --clear-checkpoint
         """,
     )
@@ -1876,11 +2050,14 @@ EXAMPLES:
                         help="Delete existing checkpoint before starting")
     parser.add_argument("--no-enrichment",  action="store_true",
                         help="Skip DuckDuckGo / company-website enrichment (faster)")
+    parser.add_argument("--reprocess-missing-location", action="store_true",
+                        help="Reprocess rows missing any of address/city/state/zip when resuming")
 
     args = parser.parse_args()
 
     scraper = CADDetailsScraper(
         use_search_enrichment=not args.no_enrichment,
+        reprocess_missing_location=args.reprocess_missing_location,
     )
 
     if args.clear_checkpoint:
